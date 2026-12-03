@@ -365,6 +365,28 @@ folders reuse the same six-digit HFPD IDs.
 Missing conservation output and health checks
 ----------------------------------------------
 
+Before step 3, the launcher first reads:
+
+  <genome>/Pipeline/run_elm.pip/status.csv
+
+When this consolidated step-2 table exists, the launcher verifies target and
+subtask coverage plus terminal status, health, and recorded output completion
+directly from the CSV. It does not call exists/stat separately for every
+annotation file, which avoids a slow metadata walk for a large proteome on the
+shared filesystem. An incomplete or unhealthy modern status table stops step 3
+and reports representative rows; it never falls back and hides that failure.
+
+Legacy genomes may not have status.csv. By default, the launcher remains
+compatible by scanning their per-protein annotations as before and explicitly
+announces this slower fallback. For a previously validated legacy reference
+proteome, use --skip-health-check to trust only that status-less legacy side:
+
+  ./run_preppi_slim.py --genome proteome_A --genome2 legacy_proteome_B \
+    --step 3 --skip-health-check
+
+Consolidated status tables are still checked when this flag is present; the
+flag does not bypass a reported failure in a modern step-2 run.
+
 conserved_slims.csv is optional during pairing. The legacy equivalent is
 motif_elm.csv. If neither exists, motif candidates are retained with
 conserved=0. The launcher reports a summary count but does not block step 3.
@@ -374,12 +396,6 @@ legacy motif_elm.txt. The required PRD-side input is either prd_candidates.csv
 or legacy prd_elm.txt. New pair files carry prd_name from prd_candidates.csv.
 For older pair files, step 4 can recover the domain name by matching the PRD
 range in <ID>.pfam.
-
-The health check scans each proteome once for orientation=both. For a previously
-validated large proteome, it can be bypassed explicitly:
-
-  ./run_preppi_slim.py --genome proteome_A --genome2 proteome_B \
-    --step 3 --skip-health-check
 
 Resetting a step
 ----------------

@@ -17,6 +17,14 @@ import tempfile
 import time
 
 
+# User configuration
+# Set this to the directory containing SCR/ and MODS/. Use None to find the
+# source relative to this file when the launcher lives in checkout/tests/.
+# PREPPI_SLIM_DIR can override this setting for a single run.
+PREPPI_SLIM_SOURCE: Path | None = Path(
+    "/groups/bh6_gp/as7656/research/github/PrePPI_SLiM/preppi_slim"
+)
+
 CONDA_ENV = Path("/groups/bh6_gp/software/conda_envs/v2")
 CONDA_PYTHON = CONDA_ENV / "bin" / "python3"
 DEFAULT_BN_FILE = Path(
@@ -74,7 +82,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="step-5 filename under <genome>/Interactions",
     )
     parser.add_argument("--batch", action="store_true")
-    parser.add_argument("--skip-health-check", action="store_true")
+    parser.add_argument(
+        "--skip-health-check", action="store_true",
+        help=(
+            "trust consolidated status and skip slow per-protein checks only "
+            "for legacy genomes without status.csv"
+        ),
+    )
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--reset-step", action="store_true")
@@ -183,7 +197,10 @@ def configure_interactively(args: argparse.Namespace, script_dir: Path) -> None:
     if args.step == 1:
         print("  --max-sequences N  limit FASTA records (default: all)")
     elif args.step == 3:
-        print("  --skip-health-check  bypass per-protein input validation")
+        print(
+            "  --skip-health-check  skip per-protein validation only for "
+            "legacy genomes without status.csv"
+        )
     elif args.step == 4:
         print("  --pair-input NAME  override the derived step-3 CSV.gz")
         print(f"  --lr-output NAME   output filename (default: {args.lr_output})")
@@ -208,7 +225,8 @@ def configure_interactively(args: argparse.Namespace, script_dir: Path) -> None:
                 ) from error
         elif args.step == 3:
             args.skip_health_check = yes_no(
-                "Skip the annotation health check?", args.skip_health_check
+                "Trust legacy genomes that lack consolidated status?",
+                args.skip_health_check,
             )
         elif args.step == 4:
             pair_input = prompt(
@@ -293,6 +311,21 @@ def consolidated_output_name(args: argparse.Namespace) -> str:
     return f"{args.genome}_vs_{args.genome2}_PrePPI_SLiM_LR.csv.gz"
 
 
+def resolve_slim_dir(script_dir: Path) -> Path:
+    override = os.environ.get("PREPPI_SLIM_DIR")
+    root = Path(override) if override else PREPPI_SLIM_SOURCE
+    root = (root if root is not None else script_dir.parent).expanduser().resolve()
+    if (root / "SCR" / "setup_genome.py").is_file() and (
+        root / "MODS" / "ProtPeptide_ELM.py"
+    ).is_file():
+        return root
+    raise SystemExit(
+        f"PrePPI-SLiM source files were not found in {root}. "
+        "Check PREPPI_SLIM_SOURCE at the top of the launcher or the "
+        "PREPPI_SLIM_DIR environment override."
+    )
+
+
 class Pipeline:
     """Execute and safely reset the five PrePPI-SLiM pipeline steps."""
 
@@ -303,7 +336,7 @@ class Pipeline:
     def __init__(self, args: argparse.Namespace, script_dir: Path) -> None:
         self.args = args
         self.script_dir = script_dir
-        self.slim_dir = script_dir.parent
+        self.slim_dir = resolve_slim_dir(script_dir)
         self.genome_dir = Path(os.environ.get(
             "HFPD_DATA_DIR",
             "/groups/bh6_gp/data/shares/databases/hfpd/genomes",
@@ -427,7 +460,101 @@ class Pipeline:
     def any_exists(*paths: Path) -> bool:
         return any(path.exists() for path in paths)
 
-    def verify_annotations(self, genome: str, role: str) -> None:
+    def verify_annotation_status(
+        self, genome: str, targets: list[str], role: str,
+    ) -> bool:
+        """Use the consolidated step-2 table without probing output files."""
+        status_file = (
+            self.genome_home(genome) / "Pipeline" / "run_elm.pip" /
+            "status.csv"
+        )
+        if not status_file.is_file():
+            return False
+        target_set = set(targets)
+        method_set = set(self.annotation_methods)
+        seen = set()
+        unhealthy = []
+        unhealthy_count = 0
+        try:
+            with status_file.open(newline="", encoding="utf-8-sig") as handle:
+                reader = csv.DictReader(handle)
+                required_columns = {
+                    "hfpd_id", "subtask_id", "status", "health",
+                    "outputs_complete",
+                }
+                missing_columns = required_columns - set(reader.fieldnames or ())
+                if missing_columns:
+                    raise SystemExit(
+                        f"Step-2 status for {genome} is empty or missing "
+                        f"columns {sorted(missing_columns)}: {status_file}"
+                    )
+                for row in reader:
+                    key = (
+                        (row.get("hfpd_id") or "").strip(),
+                        (row.get("subtask_id") or "").strip(),
+                    )
+                    if key[0] not in target_set or key[1] not in method_set:
+                        continue
+                    seen.add(key)
+                    if not (
+                        row.get("status") in {"completed", "skipped"}
+                        and row.get("health")
+                        in {"healthy", "not_applicable"}
+                        and row.get("outputs_complete")
+                        in {"yes", "not_applicable"}
+                    ):
+                        unhealthy_count += 1
+                        if len(unhealthy) < 10:
+                            unhealthy.append((key, row))
+        except (OSError, csv.Error) as error:
+            raise SystemExit(
+                f"Cannot read step-2 status for {genome}: {status_file}: {error}"
+            ) from error
+
+        expected = {
+            (target, method)
+            for target in targets
+            for method in self.annotation_methods
+        }
+        missing_rows = sorted(expected - seen)
+
+        if missing_rows or unhealthy_count:
+            print(
+                f"Step-2 status is not complete and healthy for {genome} "
+                f"({role} side).",
+                file=sys.stderr,
+            )
+            messages = [
+                f"Missing status row: {target}:{method}"
+                for target, method in missing_rows[:10]
+            ]
+            remaining_slots = 10 - len(messages)
+            messages.extend(
+                f"Unhealthy status row: {target}:{method} "
+                f"status={row.get('status') or 'missing'} "
+                f"health={row.get('health') or 'missing'}"
+                for (target, method), row in unhealthy[:remaining_slots]
+            )
+            for message in messages:
+                print(message, file=sys.stderr)
+            problem_count = len(missing_rows) + unhealthy_count
+            if problem_count > len(messages):
+                print(
+                    f"... and {problem_count - len(messages)} additional "
+                    "status problem(s).",
+                    file=sys.stderr,
+                )
+            raise SystemExit(1)
+
+        print(
+            f"Verified step-2 status for {len(targets)} target(s) in {genome} "
+            f"({role} side): {status_file}"
+        )
+        return True
+
+    def verify_annotations(
+        self, genome: str, role: str, *, scan_legacy: bool = True,
+    ) -> None:
         home = self.genome_home(genome)
         targets = self.targets(home)
         if not targets:
@@ -435,6 +562,21 @@ class Pipeline:
                 f"Sequence table or legacy target list is missing or empty: "
                 f"{home / 'seqs.csv'}; {home / 'fasta/id_list'}"
             )
+        if self.verify_annotation_status(genome, targets, role):
+            return
+        if not scan_legacy:
+            print(
+                f"Warning: {genome} has no consolidated step-2 status; "
+                "trusting its legacy annotations because --skip-health-check "
+                "was selected.",
+                file=sys.stderr,
+            )
+            return
+        print(
+            f"No consolidated step-2 status for {genome}; scanning legacy "
+            f"per-protein annotations. Use --skip-health-check only if this "
+            "legacy genome is already trusted."
+        )
         missing: list[str] = []
         missing_conservation = 0
         for target in targets:
@@ -873,21 +1015,29 @@ class Pipeline:
             )
             role = "motif"
             self.args.orientation = role
-        if not self.args.dry_run and not self.args.skip_health_check:
+        if not self.args.dry_run:
+            scan_legacy = not self.args.skip_health_check
             if role == "motif":
-                self.verify_annotations(self.genome, "motif")
-                self.verify_annotations(self.genome2, "prd")
+                self.verify_annotations(
+                    self.genome, "motif", scan_legacy=scan_legacy,
+                )
+                self.verify_annotations(
+                    self.genome2, "prd", scan_legacy=scan_legacy,
+                )
             elif role == "prd":
-                self.verify_annotations(self.genome, "prd")
-                self.verify_annotations(self.genome2, "motif")
+                self.verify_annotations(
+                    self.genome, "prd", scan_legacy=scan_legacy,
+                )
+                self.verify_annotations(
+                    self.genome2, "motif", scan_legacy=scan_legacy,
+                )
             else:
-                self.verify_annotations(self.genome, "both")
-                self.verify_annotations(self.genome2, "both")
-        elif self.args.skip_health_check:
-            print(
-                "Warning: skipping per-protein annotation checks before step 3.",
-                file=sys.stderr,
-            )
+                self.verify_annotations(
+                    self.genome, "both", scan_legacy=scan_legacy,
+                )
+                self.verify_annotations(
+                    self.genome2, "both", scan_legacy=scan_legacy,
+                )
         print("[Step 3] Enumerating compatible PRD-SLiM pairs")
         self.run_pair_orientation(role)
 
